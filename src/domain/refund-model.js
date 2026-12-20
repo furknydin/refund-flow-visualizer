@@ -1,0 +1,93 @@
+export const node = (id, label, subtitle, row, column, service, explanation, payload, result) => ({
+  id, label, subtitle, row, column, service, explanation, payload, result
+});
+
+export const NODES = Object.freeze({
+  start: node('start', 'Create refund', 'POST /refunds', 0, 1, 'Order Service → Refund API',
+    '400 TL kısmi iade isteği alınır. İstek, tekrar gönderimlere karşı kalıcı bir idempotency anahtarı taşır.',
+    { paymentId: 'pay_101', amountMinor: 40000, currency: 'TRY', idempotencyKey: 'order_101-ref_01' },
+    'İstek kabul edildi; capture tutarı 1.000 TL.'),
+  validate: node('validate', 'Validate amount', 'Reserve + outbox', 1, 1, 'Refund API → Payment DB',
+    'Capture durumu, kalan iade edilebilir tutar ve idempotency anahtarı doğrulanır. Tutar atomik olarak rezerve edilir.',
+    { refundId: 'ref_501', status: 'PENDING', reservedMinor: 40000, outbox: 'RefundRequested' },
+    'Tek transaction: refund + reservation + outbox.'),
+  claim: node('claim', 'Claim outbox', 'Load payment', 2, 1, 'Outbox Worker → Payment DB',
+    'Worker yayınlanmamış outbox kaydını lease ile claim eder ve orijinal ödeme bilgilerini yükler.',
+    { event: 'RefundRequested', refundId: 'ref_501', providerPaymentId: 'psp_pay_900' },
+    'HTTP isteği daha önce 202 Accepted döndürdü.'),
+  adapter: node('adapter', 'Resolve PSP', 'Original capture', 3, 1, 'Refund Orchestrator → PSP Adapter',
+    'Refund, capture işlemini yapan aynı PSP ve merchant hesabı üzerinden yürütülür.',
+    { provider: 'MockPSP', merchantAccount: 'merchant_01', operation: 'REFUND' },
+    'MockPspRefundAdapter seçildi.'),
+  build: node('build', 'Build request', 'Stable key', 4, 1, 'PSP Adapter',
+    'PSP request’i minor unit ile hazırlanır. Internal refund ID, provider çağrısında sabit anahtar olarak korunur.',
+    { merchantRefundId: 'ref_501', providerPaymentId: 'psp_pay_900', amountMinor: 40000, currency: 'TRY', idempotencyKey: 'ref_501' },
+    'Retry gerekirse aynı refund ID kullanılacak.'),
+  send: node('send', 'Send request', 'POST /refunds', 5, 1, 'PSP Adapter → PSP',
+    'Sağlayıcıya refund isteği gönderilir. Timeout, kesin başarısızlık olarak değerlendirilmez.',
+    { method: 'POST', path: '/provider/refunds', idempotencyKey: 'ref_501', timeoutMs: 3000 },
+    'Refund PROCESSING, PSP attempt 1.'),
+  classify: node('classify', 'Classify response', 'Accepted / ? / Fail', 6, 1, 'PSP Adapter → Refund Orchestrator',
+    'PSP sonucu accepted, sonucu belirsiz veya kesin ret olarak sınıflandırılır.', {},
+    'Seçilen senaryoya göre execution branch belirlenir.'),
+  accepted: node('accepted', 'PSP accepted', 'PENDING', 7, 0, 'PSP → Refund Orchestrator',
+    'PSP isteği kabul etmiştir; bu cevap henüz finansal kesinleşme değildir.',
+    { providerRefundId: 'psp_ref_77', status: 'PENDING' }, 'Rezervasyon korunur.'),
+  unknown: node('unknown', 'Timeout', 'UNKNOWN', 7, 1, 'PSP Adapter → Refund Orchestrator',
+    'Network timeout işlemin gerçekleşmediğini kanıtlamaz. Aynı tutar ikinci kez iade edilmemelidir.',
+    { error: 'TIMEOUT', status: 'UNKNOWN' }, 'Refund UNKNOWN; rezervasyon korunur.'),
+  rejected: node('rejected', 'Definitive', 'rejection', 7, 2, 'PSP → Refund Orchestrator',
+    'Sağlayıcı kesin ve tekrar sorgulanabilir bir ret sonucu döndürür.',
+    { code: 'REFUND_NOT_ALLOWED', status: 'FAILED', definitive: true }, 'Rezervasyon kaldırılabilir.'),
+  webhook: node('webhook', 'Receive signed', 'webhook', 8, 0, 'PSP → Webhook Handler',
+    'İmzalı refund.succeeded olayı alınır. Event ID ile mükerrer teslimler ayrıştırılır.',
+    { eventId: 'evt_901', providerRefundId: 'psp_ref_77', status: 'SUCCEEDED' }, 'Inbox evt_901 kaydedildi.'),
+  query: node('query', 'Query PSP', 'by refund ID', 8, 1, 'Reconciliation Job → PSP',
+    'Merchant refund referansı ile provider durumu sorgulanır. Körlemesine yeni refund gönderilmez.',
+    { merchantRefundId: 'ref_501', operation: 'GET_STATUS' }, 'Provider kayıtları kontrol ediliyor.'),
+  release: node('release', 'Release', 'reservation', 8, 2, 'Refund Orchestrator → Payment DB',
+    'Kesin ret sonrasında rezervasyon kaldırılır ve refund FAILED olur.',
+    { refundId: 'ref_501', status: 'FAILED', releasedMinor: 40000 }, 'Başarı ledger kaydı yazılmaz.'),
+  retry: node('retry', 'Retry same key', 'attempt 2', 9, 1, 'Reconciliation Job → PSP Adapter',
+    'Provider güvenli idempotent retry garantisi veriyorsa, aynı refund ID ve aynı tutarla ikinci deneme yapılır.',
+    { merchantRefundId: 'ref_501', idempotencyKey: 'ref_501', amountMinor: 40000, attempt: 2 }, 'Yeni refund kaydı oluşturulmaz.'),
+  manual: node('manual', 'Keep UNKNOWN', 'Manual review', 9, 2, 'Reconciliation Job → Operations',
+    'Kesin sonuç alınamadığı ve güvenli retry mümkün olmadığı için manuel inceleme açılır.',
+    { refundId: 'ref_501', status: 'UNKNOWN', action: 'MANUAL_REVIEW' }, 'Rezervasyon korunur.'),
+  verify: node('verify', 'Verify final', 'result', 10, 0, 'Webhook / Reconciliation → Refund Finalizer',
+    'Refund ID, provider referansı, tutar, para birimi ve olay bütünlüğü doğrulanır.',
+    { refundId: 'ref_501', providerRefundId: 'psp_ref_77', amountMinor: 40000, status: 'SUCCEEDED' }, 'Kesinleşmeye hazır doğrulanmış sonuç.'),
+  retryResult: node('retryResult', 'Retry response', 'SUCCEEDED', 10, 1, 'PSP → Reconciliation Job',
+    'İkinci çağrı aynı mantıksal refund için kesin başarı döndürür.',
+    { providerRefundId: 'psp_ref_77', status: 'SUCCEEDED' }, 'Tek refund garantisi korunur.'),
+  finalize: node('finalize', 'Finalize refund', 'Ledger + outbox', 11, 0, 'Refund Finalizer → Payment DB / Ledger',
+    'Tek transaction içinde rezervasyon kapatılır, iade kesinleşir, benzersiz ledger ve sonuç outbox kaydı yazılır.',
+    { refundId: 'ref_501', status: 'SUCCEEDED', refundedMinor: 40000, ledgerRef: 'ledger_ref_501', outbox: 'RefundSucceeded' },
+    'Payment PARTIALLY_REFUNDED; kalan 600 TL.'),
+  failedEvent: node('failedEvent', 'RefundFailed', 'event', 11, 2, 'Outbox Worker → Order Service',
+    'Kesin başarısızlık downstream servislere idempotent event olarak yayınlanır.',
+    { event: 'RefundFailed', refundId: 'ref_501' }, 'Ledger değişmedi.'),
+  successEvent: node('successEvent', 'RefundSucceeded', 'event', 12, 0, 'Outbox Worker → Order Service',
+    'Başarı olayı sipariş ve bildirim servisleri tarafından idempotent tüketilir.',
+    { event: 'RefundSucceeded', refundId: 'ref_501', amountMinor: 40000 }, 'Bankadaki hesaba geçiş süresi PSP’ye bağlıdır.')
+});
+
+const BASE = ['start', 'validate', 'claim', 'adapter', 'build', 'send', 'classify'];
+
+export const SCENARIOS = Object.freeze({
+  success: { label: 'Başarılı · webhook ile kesinleşme', path: [...BASE, 'accepted', 'webhook', 'verify', 'finalize', 'successEvent'] },
+  reject: { label: 'Kesin ret · PSP rejected', path: [...BASE, 'rejected', 'release', 'failedEvent'] },
+  found: { label: 'Timeout · reconciliation başarılı', path: [...BASE, 'unknown', 'query', 'verify', 'finalize', 'successEvent'] },
+  retry: { label: 'Timeout · güvenli retry başarılı', path: [...BASE, 'unknown', 'query', 'retry', 'retryResult', 'verify', 'finalize', 'successEvent'] },
+  unknown: { label: 'Timeout · sonuç hâlâ belirsiz', path: [...BASE, 'unknown', 'query', 'manual'] }
+});
+
+export const EDGES = Object.freeze([
+  ['start', 'validate', ''], ['validate', 'claim', ''], ['claim', 'adapter', ''], ['adapter', 'build', ''],
+  ['build', 'send', ''], ['send', 'classify', ''], ['classify', 'accepted', 'Accepted'],
+  ['classify', 'unknown', 'Timeout'], ['classify', 'rejected', 'Rejected'], ['accepted', 'webhook', ''],
+  ['webhook', 'verify', ''], ['unknown', 'query', ''], ['query', 'verify', 'Found'],
+  ['query', 'retry', 'Safe retry'], ['query', 'manual', 'Unclear'], ['retry', 'retryResult', ''],
+  ['retryResult', 'verify', ''], ['rejected', 'release', ''], ['release', 'failedEvent', ''],
+  ['verify', 'finalize', ''], ['finalize', 'successEvent', '']
+]);
